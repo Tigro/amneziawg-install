@@ -66,7 +66,7 @@ function checkOS() {
 			echo "Your version of Fedora (${VERSION_ID}) is not supported. Please use Fedora 39 or later"
 			exit 1
 		fi
-	elif [[ ${OS} == 'centos' ]] || [[ ${OS} == 'almalinux' ]] || [[ ${OS} == 'rocky' ]]; then
+	elif [[ ${OS} == 'centos' ]] || [[ ${OS} == 'rhel' ]] || [[ ${OS} == 'almalinux' ]] || [[ ${OS} == 'rocky' ]]; then
 		if [[ ${VERSION_ID} == 7* ]] || [[ ${VERSION_ID} == 8* ]]; then
 			echo "Your version of CentOS (${VERSION_ID}) is not supported. Please use CentOS 9 or later"
 			exit 1
@@ -425,6 +425,19 @@ function installQuestions() {
 	read -n1 -r -p "Press any key to continue..."
 }
 
+# On RHEL / AlmaLinux / Rocky the "dnf copr enable tigro/amneziawg" repo file is created with an
+# incorrect baseurl that points to the EPEL build path (".../tigro/amneziawg/epel-$releasever-$basearch/").
+# The packages for these systems actually live under the "rhel" path, so only the "epel" segment is
+# rewritten to "rhel" (the release version and $basearch stay unchanged). CentOS Stream resolves to
+# the correct repository on its own and is intentionally left untouched.
+function fixCoprRepoForRhel() {
+	local repo_file
+	repo_file=$(grep -rlE '^baseurl=.*tigro/amneziawg/epel' /etc/yum.repos.d/ 2>/dev/null | grep '\.repo$')
+	[[ -z ${repo_file} ]] && return 0
+	sed -i 's#amneziawg/epel#amneziawg/rhel#g' ${repo_file}
+	echo "Corrected tigro/amneziawg copr baseurl (epel -> rhel) in: ${repo_file}"
+}
+
 function installAmneziaWG() {
 	# Run setup questions first
 	installQuestions
@@ -460,10 +473,15 @@ function installAmneziaWG() {
 		dnf install -y epel-release
 		dnf copr enable -y tigro/amneziawg
 		dnf install -y amneziawg-kmod amneziawg-tools qrencode iptables
-	elif [[ ${OS} == 'centos' ]] || [[ ${OS} == 'almalinux' ]] || [[ ${OS} == 'rocky' ]]; then
+	elif [[ ${OS} == 'centos' ]] || [[ ${OS} == 'rhel' ]] || [[ ${OS} == 'almalinux' ]] || [[ ${OS} == 'rocky' ]]; then
 		dnf config-manager --set-enabled crb
 		dnf install -y epel-release
 		dnf copr enable -y tigro/amneziawg
+		# RHEL/AlmaLinux/Rocky get an incorrect "epel" baseurl from copr - rewrite it to "rhel".
+		# CentOS Stream already resolves to the correct repository, so it is left untouched.
+		if [[ ${OS} != 'centos' ]]; then
+			fixCoprRepoForRhel
+		fi
 		dnf install -y kmod-amneziawg amneziawg-tools qrencode iptables
 	fi
 
