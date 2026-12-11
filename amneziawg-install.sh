@@ -10,6 +10,19 @@ NC='\033[0m'
 
 AMNEZIAWG_DIR="/etc/amnezia/amneziawg"
 
+# AmneziaWG protocol version written into the generated configs.
+#   3 = AmneziaWG 3.1 (default for the RHEL family)
+#   2 = AmneziaWG 2.0 (legacy; always used on Debian/Ubuntu)
+# Force the legacy format with the --awg2 flag.
+AWG2=0
+for _cli_arg in "$@"; do
+	case "${_cli_arg}" in
+	--awg2)
+		AWG2=1
+		;;
+	esac
+done
+
 function isRoot() {
 	if [ "${EUID}" -ne 0 ]; then
 		echo "You need to run this script as root"
@@ -151,6 +164,148 @@ function readH1AndH2AndH3AndH4() {
 	done
 }
 
+# --- AmneziaWG 3.1 helpers -------------------------------------------------
+
+function generateS3AndS4() {
+	RANDOM_AWG_S3=$(shuf -i15-150 -n1)
+	RANDOM_AWG_S4=$(shuf -i15-150 -n1)
+}
+
+function readS3AndS4() {
+	SERVER_AWG_S3=0
+	SERVER_AWG_S4=0
+	until [[ ${SERVER_AWG_S3} =~ ^[0-9]+$ ]] && (( ${SERVER_AWG_S3} >= 15 )) && (( ${SERVER_AWG_S3} <= 150 )); do
+		read -rp "Server AmneziaWG S3 [15-150]: " -e -i ${RANDOM_AWG_S3} SERVER_AWG_S3
+	done
+	until [[ ${SERVER_AWG_S4} =~ ^[0-9]+$ ]] && (( ${SERVER_AWG_S4} >= 15 )) && (( ${SERVER_AWG_S4} <= 150 )); do
+		read -rp "Server AmneziaWG S4 [15-150]: " -e -i ${RANDOM_AWG_S4} SERVER_AWG_S4
+	done
+}
+
+# Read a single header value expressed either as "lo-hi" or as a plain number.
+# The validated result is stored into the variable named by the 3rd argument.
+function readHRange() {
+	local _prompt=$1
+	local _default=$2
+	local _varname=$3
+	local _value=""
+	while true; do
+		read -rp "${_prompt}: " -e -i "${_default}" _value
+		if [[ ${_value} =~ ^([0-9]+)-([0-9]+)$ ]] && (( ${BASH_REMATCH[1]} >= 1 )) && (( ${BASH_REMATCH[1]} <= ${BASH_REMATCH[2]} )); then
+			printf -v "${_varname}" '%s-%s' "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}"
+			return 0
+		elif [[ ${_value} =~ ^[0-9]+$ ]] && (( ${_value} >= 1 )); then
+			printf -v "${_varname}" '%s' "${_value}"
+			return 0
+		fi
+		echo "AmneziaWG require a header as lo-hi (lo <= hi) or a single number"
+	done
+}
+
+# Four default, non-overlapping header ranges within the 5..2147483647 space.
+function generateH1AndH2AndH3AndH4Ranges() {
+	RANDOM_AWG_H1="1000000-1999999"
+	RANDOM_AWG_H2="2000000-2999999"
+	RANDOM_AWG_H3="3000000-3999999"
+	RANDOM_AWG_H4="4000000-4999999"
+}
+
+# Expand "lo-hi" or "value" into the globals H_LO and H_HI.
+function headerBounds() {
+	local _h=$1
+	if [[ ${_h} =~ ^([0-9]+)-([0-9]+)$ ]]; then
+		H_LO=${BASH_REMATCH[1]}
+		H_HI=${BASH_REMATCH[2]}
+	else
+		H_LO=${_h}
+		H_HI=${_h}
+	fi
+}
+
+# Return success (0) when any two of the four header ranges overlap.
+function headersOverlap() {
+	local -a lo hi
+	local i j
+	headerBounds "${SERVER_AWG_H1}"
+	lo[0]=${H_LO}; hi[0]=${H_HI}
+	headerBounds "${SERVER_AWG_H2}"
+	lo[1]=${H_LO}; hi[1]=${H_HI}
+	headerBounds "${SERVER_AWG_H3}"
+	lo[2]=${H_LO}; hi[2]=${H_HI}
+	headerBounds "${SERVER_AWG_H4}"
+	lo[3]=${H_LO}; hi[3]=${H_HI}
+	for i in 0 1 2 3; do
+		for j in 0 1 2 3; do
+			if (( i < j )) && (( lo[i] <= hi[j] && lo[j] <= hi[i] )); then
+				return 0
+			fi
+		done
+	done
+	return 1
+}
+
+function readH1AndH2AndH3AndH4Ranges() {
+	readHRange "Server AmneziaWG H1 range [lo-hi]" "${RANDOM_AWG_H1}" SERVER_AWG_H1
+	readHRange "Server AmneziaWG H2 range [lo-hi]" "${RANDOM_AWG_H2}" SERVER_AWG_H2
+	readHRange "Server AmneziaWG H3 range [lo-hi]" "${RANDOM_AWG_H3}" SERVER_AWG_H3
+	readHRange "Server AmneziaWG H4 range [lo-hi]" "${RANDOM_AWG_H4}" SERVER_AWG_H4
+	while headersOverlap; do
+		echo "AmneziaWG require H1, H2, H3 and H4 ranges to not overlap"
+		readHRange "Server AmneziaWG H1 range [lo-hi]" "${SERVER_AWG_H1}" SERVER_AWG_H1
+		readHRange "Server AmneziaWG H2 range [lo-hi]" "${SERVER_AWG_H2}" SERVER_AWG_H2
+		readHRange "Server AmneziaWG H3 range [lo-hi]" "${SERVER_AWG_H3}" SERVER_AWG_H3
+		readHRange "Server AmneziaWG H4 range [lo-hi]" "${SERVER_AWG_H4}" SERVER_AWG_H4
+	done
+}
+
+function readHeaderProtection() {
+	SERVER_AWG_HEADER_PROTECTION="n"
+	SERVER_AWG_HEADER_PROTECTION_KEY=""
+	local _answer
+	read -rp "Server AmneziaWG enable Header Protection? [y/n]: " -e -i y _answer
+	if [[ ${_answer,,} == "y" ]]; then
+		SERVER_AWG_HEADER_PROTECTION="y"
+		SERVER_AWG_HEADER_PROTECTION_KEY=$(awg genkey)
+	fi
+}
+
+function readRandomTrailers() {
+	SERVER_AWG_RANDOM_TRAILERS="false"
+	local _answer
+	read -rp "Server AmneziaWG enable RandomTrailers? [y/n]: " -e -i y _answer
+	if [[ ${_answer,,} == "y" ]]; then
+		SERVER_AWG_RANDOM_TRAILERS="true"
+	fi
+}
+
+function readDisableCookies() {
+	SERVER_AWG_DISABLE_COOKIES="false"
+	local _answer
+	read -rp "Server AmneziaWG disable handshake Cookies? [y/n]: " -e -i n _answer
+	if [[ ${_answer,,} == "y" ]]; then
+		SERVER_AWG_DISABLE_COOKIES="true"
+	fi
+}
+
+function readContentPaddingAddition() {
+	SERVER_AWG_CONTENT_PADDING=""
+	local _value
+	while true; do
+		read -rp "Server AmneziaWG ContentPaddingAddition range [a-b, empty to disable]: " -e -i "" _value
+		if [[ -z ${_value} ]]; then
+			SERVER_AWG_CONTENT_PADDING=""
+			return 0
+		fi
+		if [[ ${_value} =~ ^([0-9]+)-([0-9]+)$ ]] && (( ${BASH_REMATCH[1]} <= ${BASH_REMATCH[2]} )); then
+			SERVER_AWG_CONTENT_PADDING="${BASH_REMATCH[1]}-${BASH_REMATCH[2]}"
+			return 0
+		fi
+		echo "AmneziaWG require ContentPaddingAddition as a-b (a <= b) or empty to disable"
+	done
+}
+
+# --- end AmneziaWG 3.1 helpers ---------------------------------------------
+
 function installQuestions() {
 	echo "AmneziaWG server installer (https://github.com/varckin/amneziawg-install)"
 	echo ""
@@ -233,16 +388,34 @@ function installQuestions() {
 		readS1AndS2
 	done
 
-	# H1 && H2 && H3 && H4
-	generateH1AndH2AndH3AndH4
-	while (( ${RANDOM_AWG_H1} == ${RANDOM_AWG_H2} )) || (( ${RANDOM_AWG_H1} == ${RANDOM_AWG_H3} )) || (( ${RANDOM_AWG_H1} == ${RANDOM_AWG_H4} )) || (( ${RANDOM_AWG_H2} == ${RANDOM_AWG_H3} )) || (( ${RANDOM_AWG_H2} == ${RANDOM_AWG_H4} )) || (( ${RANDOM_AWG_H3} == ${RANDOM_AWG_H4} )); do
+	# H1 && H2 && H3 && H4 (and the extra AWG 3.1 parameters)
+	if [[ ${AWG_VERSION} -eq 3 ]]; then
+		# AWG 3.1: headers are ranges and must not overlap each other
+		generateH1AndH2AndH3AndH4Ranges
+		readH1AndH2AndH3AndH4Ranges
+
+		# S3 && S4 (cookie / transport message padding)
+		generateS3AndS4
+		readS3AndS4
+
+		# Header Protection (needs S1-S4 >= 12, guaranteed by the S prompts)
+		readHeaderProtection
+
+		# RandomTrailers / DisableCookies / ContentPaddingAddition
+		readRandomTrailers
+		readDisableCookies
+		readContentPaddingAddition
+	else
 		generateH1AndH2AndH3AndH4
-	done
-	readH1AndH2AndH3AndH4
-	while (( ${SERVER_AWG_H1} == ${SERVER_AWG_H2} )) || (( ${SERVER_AWG_H1} == ${SERVER_AWG_H3} )) || (( ${SERVER_AWG_H1} == ${SERVER_AWG_H4} )) || (( ${SERVER_AWG_H2} == ${SERVER_AWG_H3} )) || (( ${SERVER_AWG_H2} == ${SERVER_AWG_H4} )) || (( ${SERVER_AWG_H3} == ${SERVER_AWG_H4} )); do
-		echo "AmneziaWG require H1 and H2 and H3 and H4 be different"
+		while (( ${RANDOM_AWG_H1} == ${RANDOM_AWG_H2} )) || (( ${RANDOM_AWG_H1} == ${RANDOM_AWG_H3} )) || (( ${RANDOM_AWG_H1} == ${RANDOM_AWG_H4} )) || (( ${RANDOM_AWG_H2} == ${RANDOM_AWG_H3} )) || (( ${RANDOM_AWG_H2} == ${RANDOM_AWG_H4} )) || (( ${RANDOM_AWG_H3} == ${RANDOM_AWG_H4} )); do
+			generateH1AndH2AndH3AndH4
+		done
 		readH1AndH2AndH3AndH4
-	done
+		while (( ${SERVER_AWG_H1} == ${SERVER_AWG_H2} )) || (( ${SERVER_AWG_H1} == ${SERVER_AWG_H3} )) || (( ${SERVER_AWG_H1} == ${SERVER_AWG_H4} )) || (( ${SERVER_AWG_H2} == ${SERVER_AWG_H3} )) || (( ${SERVER_AWG_H2} == ${SERVER_AWG_H4} )) || (( ${SERVER_AWG_H3} == ${SERVER_AWG_H4} )); do
+			echo "AmneziaWG require H1 and H2 and H3 and H4 be different"
+			readH1AndH2AndH3AndH4
+		done
+	fi
 
 	echo ""
 	echo "Okay, that was all I needed. We are ready to setup your AmneziaWG server now."
@@ -298,7 +471,8 @@ function installAmneziaWG() {
 	SERVER_PUB_KEY=$(echo "${SERVER_PRIV_KEY}" | awg pubkey)
 
 	# Save WireGuard settings
-	echo "SERVER_PUB_IP=${SERVER_PUB_IP}
+	echo "AWG_VERSION=${AWG_VERSION}
+SERVER_PUB_IP=${SERVER_PUB_IP}
 SERVER_PUB_NIC=${SERVER_PUB_NIC}
 SERVER_AWG_NIC=${SERVER_AWG_NIC}
 SERVER_AWG_IPV4=${SERVER_AWG_IPV4}
@@ -319,6 +493,16 @@ SERVER_AWG_H2=${SERVER_AWG_H2}
 SERVER_AWG_H3=${SERVER_AWG_H3}
 SERVER_AWG_H4=${SERVER_AWG_H4}" >"${AMNEZIAWG_DIR}/params"
 
+	if [[ ${AWG_VERSION} -eq 3 ]]; then
+		echo "SERVER_AWG_S3=${SERVER_AWG_S3}
+SERVER_AWG_S4=${SERVER_AWG_S4}
+SERVER_AWG_HEADER_PROTECTION=${SERVER_AWG_HEADER_PROTECTION}
+SERVER_AWG_HEADER_PROTECTION_KEY=${SERVER_AWG_HEADER_PROTECTION_KEY}
+SERVER_AWG_RANDOM_TRAILERS=${SERVER_AWG_RANDOM_TRAILERS}
+SERVER_AWG_DISABLE_COOKIES=${SERVER_AWG_DISABLE_COOKIES}
+SERVER_AWG_CONTENT_PADDING=${SERVER_AWG_CONTENT_PADDING}" >>"${AMNEZIAWG_DIR}/params"
+	fi
+
 	# Add server interface
 	echo "[Interface]
 Address = ${SERVER_AWG_IPV4}/24,${SERVER_AWG_IPV6}/64
@@ -333,6 +517,25 @@ H1 = ${SERVER_AWG_H1}
 H2 = ${SERVER_AWG_H2}
 H3 = ${SERVER_AWG_H3}
 H4 = ${SERVER_AWG_H4}" >"${SERVER_AWG_CONF}"
+
+	if [[ ${AWG_VERSION} -eq 3 ]]; then
+		{
+			echo "S3 = ${SERVER_AWG_S3}"
+			echo "S4 = ${SERVER_AWG_S4}"
+			if [[ ${SERVER_AWG_HEADER_PROTECTION} == "y" ]]; then
+				echo "HeaderProtectionKey = ${SERVER_AWG_HEADER_PROTECTION_KEY}"
+			fi
+			if [[ ${SERVER_AWG_RANDOM_TRAILERS} == "true" ]]; then
+				echo "RandomTrailers = true"
+			fi
+			if [[ ${SERVER_AWG_DISABLE_COOKIES} == "true" ]]; then
+				echo "DisableCookies = true"
+			fi
+			if [[ -n ${SERVER_AWG_CONTENT_PADDING} ]]; then
+				echo "ContentPaddingAddition = ${SERVER_AWG_CONTENT_PADDING}"
+			fi
+		} >>"${SERVER_AWG_CONF}"
+	fi
 
 	if pgrep firewalld; then
 		FIREWALLD_IPV4_ADDRESS=$(echo "${SERVER_AWG_IPV4}" | cut -d"." -f1-3)".0"
@@ -457,6 +660,30 @@ function newClient() {
 
 	HOME_DIR=$(getHomeDirForClient "${CLIENT_NAME}")
 
+	# Build the extra client-side AWG 3.1 lines (mirror of the server config)
+	CLIENT_AWG_EXTRA_LINES=""
+	if [[ ${AWG_VERSION} -eq 3 ]]; then
+		CLIENT_AWG_EXTRA_LINES="
+S3 = ${SERVER_AWG_S3}
+S4 = ${SERVER_AWG_S4}"
+		if [[ ${SERVER_AWG_HEADER_PROTECTION} == "y" ]]; then
+			CLIENT_AWG_EXTRA_LINES="${CLIENT_AWG_EXTRA_LINES}
+HeaderProtectionKey = ${SERVER_AWG_HEADER_PROTECTION_KEY}"
+		fi
+		if [[ ${SERVER_AWG_RANDOM_TRAILERS} == "true" ]]; then
+			CLIENT_AWG_EXTRA_LINES="${CLIENT_AWG_EXTRA_LINES}
+RandomTrailers = true"
+		fi
+		if [[ ${SERVER_AWG_DISABLE_COOKIES} == "true" ]]; then
+			CLIENT_AWG_EXTRA_LINES="${CLIENT_AWG_EXTRA_LINES}
+DisableCookies = true"
+		fi
+		if [[ -n ${SERVER_AWG_CONTENT_PADDING} ]]; then
+			CLIENT_AWG_EXTRA_LINES="${CLIENT_AWG_EXTRA_LINES}
+ContentPaddingAddition = ${SERVER_AWG_CONTENT_PADDING}"
+		fi
+	fi
+
 	# Create client file and add the server as a peer
 	echo "[Interface]
 PrivateKey = ${CLIENT_PRIV_KEY}
@@ -470,7 +697,7 @@ S2 = ${SERVER_AWG_S2}
 H1 = ${SERVER_AWG_H1}
 H2 = ${SERVER_AWG_H2}
 H3 = ${SERVER_AWG_H3}
-H4 = ${SERVER_AWG_H4}
+H4 = ${SERVER_AWG_H4}${CLIENT_AWG_EXTRA_LINES}
 
 [Peer]
 PublicKey = ${SERVER_PUB_KEY}
@@ -601,6 +828,8 @@ function uninstallAmneziaWG() {
 
 function loadParams() {
 	source "${AMNEZIAWG_DIR}/params"
+	# Older params files have no version field: treat them as legacy AWG 2.0
+	AWG_VERSION=${AWG_VERSION:-2}
 	SERVER_AWG_CONF="${AMNEZIAWG_DIR}/${SERVER_AWG_NIC}.conf"
 }
 
@@ -645,5 +874,12 @@ if [[ -e "${AMNEZIAWG_DIR}/params" ]]; then
 	loadParams
 	manageMenu
 else
+	# Debian/Ubuntu keep the legacy AWG 2.0 config format. The RHEL family
+	# (Fedora, CentOS, AlmaLinux, Rocky) defaults to AWG 3.1 unless --awg2.
+	if [[ ${OS} == "debian" || ${OS} == "ubuntu" ]] || [[ ${AWG2} -eq 1 ]]; then
+		AWG_VERSION=2
+	else
+		AWG_VERSION=3
+	fi
 	installAmneziaWG
 fi
