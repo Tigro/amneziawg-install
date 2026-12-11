@@ -265,8 +265,10 @@ function readHeaderProtection() {
 	read -rp "Server AmneziaWG enable Header Protection? [y/n]: " -e -i y _answer
 	if [[ ${_answer,,} == "y" ]]; then
 		SERVER_AWG_HEADER_PROTECTION="y"
-		SERVER_AWG_HEADER_PROTECTION_KEY=$(awg genkey)
 	fi
+	# NOTE: the HeaderProtectionKey itself is generated later in
+	# installAmneziaWG, because the "awg" tool is not installed yet while
+	# these questions run (generating it here would produce an empty key).
 }
 
 function readRandomTrailers() {
@@ -470,6 +472,12 @@ function installAmneziaWG() {
 	SERVER_PRIV_KEY=$(awg genkey)
 	SERVER_PUB_KEY=$(echo "${SERVER_PRIV_KEY}" | awg pubkey)
 
+	# The AWG 3.1 HeaderProtectionKey needs the (now installed) awg tool, so
+	# it is generated here instead of during installQuestions.
+	if [[ ${AWG_VERSION} -eq 3 && ${SERVER_AWG_HEADER_PROTECTION} == "y" ]]; then
+		SERVER_AWG_HEADER_PROTECTION_KEY=$(awg genkey)
+	fi
+
 	# Save WireGuard settings
 	echo "AWG_VERSION=${AWG_VERSION}
 SERVER_PUB_IP=${SERVER_PUB_IP}
@@ -522,14 +530,14 @@ H4 = ${SERVER_AWG_H4}" >"${SERVER_AWG_CONF}"
 		{
 			echo "S3 = ${SERVER_AWG_S3}"
 			echo "S4 = ${SERVER_AWG_S4}"
-			if [[ ${SERVER_AWG_HEADER_PROTECTION} == "y" ]]; then
+			if [[ ${SERVER_AWG_HEADER_PROTECTION} == "y" && -n ${SERVER_AWG_HEADER_PROTECTION_KEY} ]]; then
 				echo "HeaderProtectionKey = ${SERVER_AWG_HEADER_PROTECTION_KEY}"
 			fi
 			if [[ ${SERVER_AWG_RANDOM_TRAILERS} == "true" ]]; then
-				echo "RandomTrailers = true"
+				echo "RandomTrailers = on"
 			fi
 			if [[ ${SERVER_AWG_DISABLE_COOKIES} == "true" ]]; then
-				echo "DisableCookies = true"
+				echo "DisableCookies = on"
 			fi
 			if [[ -n ${SERVER_AWG_CONTENT_PADDING} ]]; then
 				echo "ContentPaddingAddition = ${SERVER_AWG_CONTENT_PADDING}"
@@ -666,17 +674,17 @@ function newClient() {
 		CLIENT_AWG_EXTRA_LINES="
 S3 = ${SERVER_AWG_S3}
 S4 = ${SERVER_AWG_S4}"
-		if [[ ${SERVER_AWG_HEADER_PROTECTION} == "y" ]]; then
+		if [[ ${SERVER_AWG_HEADER_PROTECTION} == "y" && -n ${SERVER_AWG_HEADER_PROTECTION_KEY} ]]; then
 			CLIENT_AWG_EXTRA_LINES="${CLIENT_AWG_EXTRA_LINES}
 HeaderProtectionKey = ${SERVER_AWG_HEADER_PROTECTION_KEY}"
 		fi
 		if [[ ${SERVER_AWG_RANDOM_TRAILERS} == "true" ]]; then
 			CLIENT_AWG_EXTRA_LINES="${CLIENT_AWG_EXTRA_LINES}
-RandomTrailers = true"
+RandomTrailers = on"
 		fi
 		if [[ ${SERVER_AWG_DISABLE_COOKIES} == "true" ]]; then
 			CLIENT_AWG_EXTRA_LINES="${CLIENT_AWG_EXTRA_LINES}
-DisableCookies = true"
+DisableCookies = on"
 		fi
 		if [[ -n ${SERVER_AWG_CONTENT_PADDING} ]]; then
 			CLIENT_AWG_EXTRA_LINES="${CLIENT_AWG_EXTRA_LINES}
