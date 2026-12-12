@@ -794,10 +794,94 @@ function revokeClient() {
 	awg syncconf "${SERVER_AWG_NIC}" <(awg-quick strip "${SERVER_AWG_NIC}")
 }
 
+# Marks an APT source file as disabled without removing it: a deb822 stanza gets
+# the "Enabled: no" field, classic one-line "deb"/"deb-src" entries are commented out.
+function disableAptRepoFile() {
+	local _file=$1
+	[[ -f ${_file} ]] || return 0
+	if grep -qE '^[[:space:]]*Types:' "${_file}"; then
+		if grep -qE '^[[:space:]]*Enabled:' "${_file}"; then
+			sed -i 's/^[[:space:]]*Enabled:.*/Enabled: no/' "${_file}"
+		else
+			sed -i '0,/^[[:space:]]*Types:/s//Enabled: no\n&/' "${_file}"
+		fi
+	else
+		sed -i -E 's/^([[:space:]]*)(deb(-src)?([[:space:]]|$))/\1# \2/' "${_file}"
+	fi
+	echo "Disabled APT repository file: ${_file}"
+}
+
+# Writes "enabled=0" into a dnf repository file, keeping the file itself.
+function disableDnfRepoFile() {
+	local _file=$1
+	[[ -f ${_file} ]] || return 0
+	if grep -qE '^enabled=' "${_file}"; then
+		sed -i 's/^enabled=.*/enabled=0/' "${_file}"
+	else
+		echo "enabled=0" >>"${_file}"
+	fi
+	echo "Disabled dnf repository file: ${_file}"
+}
+
+# Disables the AmneziaWG repositories of the running system. Packages and GPG keys
+# are left untouched: the repository files stay in place and only stop being used.
+function disableAmneziaRepos() {
+	local repo_file
+	if [[ ${OS} == 'ubuntu' ]] || [[ ${OS} == 'debian' ]]; then
+		disableAptRepoFile "/etc/apt/sources.list.d/amneziawg.sources"
+		disableAptRepoFile "/etc/apt/sources.list.d/amneziawg.sources.list"
+		for repo_file in /etc/apt/sources.list.d/amnezia-ubuntu-ppa-*.sources /etc/apt/sources.list.d/amnezia-ubuntu-ppa-*.list; do
+			disableAptRepoFile "${repo_file}"
+		done
+	else
+		dnf copr disable -y tigro/amneziawg 2>/dev/null || true
+		for repo_file in /etc/yum.repos.d/_copr_tigro-amneziawg.repo /etc/yum.repos.d/*amneziawg*.repo; do
+			disableDnfRepoFile "${repo_file}"
+		done
+	fi
+}
+
+# Removes every installed AmneziaWG package, including module packages such as
+# amneziawg-dkms that are not listed by name and would stay as automatically
+# installed dependencies. Only installed packages are passed to apt.
+function removeAptAmneziaPackages() {
+	local INSTALLED
+	INSTALLED=$(dpkg-query -W -f '${Package}\n' 'amneziawg*' 2>/dev/null)
+	if [[ -z ${INSTALLED} ]]; then
+		echo "No installed AmneziaWG packages found."
+		return 0
+	fi
+	apt remove -y ${INSTALLED}
+	apt-get autoremove -y
+}
+
+# Removes every installed AmneziaWG package: amneziawg*, akmod-amneziawg and the
+# kmod-amneziawg built packages. Client side packages (NetworkManager-amneziawg)
+# are not matched. Only installed packages are passed to dnf.
+function removeDnfAmneziaPackages() {
+	local INSTALLED
+	INSTALLED=$(rpm -qa | grep -E '^(amneziawg|akmod-amneziawg|kmod-amneziawg)')
+	if [[ -z ${INSTALLED} ]]; then
+		echo "No installed AmneziaWG packages found."
+		return 0
+	fi
+	dnf remove -y ${INSTALLED}
+}
+
+# Removes the AmneziaWG configuration. With the "configs" argument the packages are
+# left installed and the repositories are only disabled instead of being removed.
 function uninstallAmneziaWG() {
-	echo ""
-	echo -e "\n${RED}WARNING: This will uninstall AmneziaWG and remove all the configuration files!${NC}"
-	echo -e "${ORANGE}Please backup the /etc/amnezia/amneziawg directory if you want to keep your configuration files.\n${NC}"
+	local CONFIGS_ONLY=${1:-full}
+	if [[ ${CONFIGS_ONLY} == "configs" ]]; then
+		echo ""
+		echo -e "\n${RED}WARNING: This will remove all the AmneziaWG configuration files!${NC}"
+		echo -e "${ORANGE}The packages stay installed, the repositories are only disabled (enabled=0).${NC}"
+		echo -e "${ORANGE}Please backup the /etc/amnezia/amneziawg directory if you want to keep your configuration files.\n${NC}"
+	else
+		echo ""
+		echo -e "\n${RED}WARNING: This will uninstall AmneziaWG and remove all the configuration files!${NC}"
+		echo -e "${ORANGE}Please backup the /etc/amnezia/amneziawg directory if you want to keep your configuration files.\n${NC}"
+	fi
 	read -rp "Do you really want to remove AmneziaWG? [y/n]: " -e REMOVE
 	REMOVE=${REMOVE:-n}
 	if [[ $REMOVE == 'y' ]]; then
@@ -813,8 +897,10 @@ function uninstallAmneziaWG() {
 		# Remove config files
 		rm -rf ${AMNEZIAWG_DIR}/*
 
-		if [[ ${OS} == 'ubuntu' ]]; then
-			apt remove -y amneziawg amneziawg-tools
+		if [[ ${CONFIGS_ONLY} == "configs" ]]; then
+			disableAmneziaRepos
+		elif [[ ${OS} == 'ubuntu' ]]; then
+			removeAptAmneziaPackages
 			add-apt-repository -ry ppa:amnezia/ppa
 			if [[ -e /etc/apt/sources.list.d/ubuntu.sources ]]; then
 				rm -f /etc/apt/sources.list.d/amneziawg.sources
@@ -822,16 +908,12 @@ function uninstallAmneziaWG() {
 				rm -f /etc/apt/sources.list.d/amneziawg.sources.list
 			fi
 		elif [[ ${OS} == 'debian' ]]; then
-			apt-get remove -y amneziawg amneziawg-tools
+			removeAptAmneziaPackages
 			rm -f /etc/apt/sources.list.d/amneziawg.sources.list
 			apt-key del 57290828
 			apt update
-		elif [[ ${OS} == 'fedora' ]]; then
-			amnezia_rpms="(rpm -qa | grep kmod | grep amneziawg)"
-			dnf remove -y $amnezia_rpms
-			dnf copr disable -y tigro/amneziawg
-		elif [[ ${OS} == 'centos' ]] || [[ ${OS} == 'almalinux' ]] || [[ ${OS} == 'rocky' ]]; then
-			dnf remove -y kmod-amneziawg amneziawg-tools
+		elif [[ ${OS} == 'fedora' ]] || [[ ${OS} == 'centos' ]] || [[ ${OS} == 'rhel' ]] || [[ ${OS} == 'almalinux' ]] || [[ ${OS} == 'rocky' ]]; then
+			removeDnfAmneziaPackages
 			dnf copr disable -y tigro/amneziawg
 		fi
 
@@ -840,10 +922,18 @@ function uninstallAmneziaWG() {
 		AWG_RUNNING=$?
 
 		if [[ ${AWG_RUNNING} -eq 0 ]]; then
-			echo "AmneziaWG failed to uninstall properly."
+			if [[ ${CONFIGS_ONLY} == "configs" ]]; then
+				echo "AmneziaWG configuration was not removed properly: the service is still active."
+			else
+				echo "AmneziaWG failed to uninstall properly."
+			fi
 			exit 1
 		else
-			echo "AmneziaWG uninstalled successfully."
+			if [[ ${CONFIGS_ONLY} == "configs" ]]; then
+				echo "AmneziaWG configuration removed. The packages are still installed."
+			else
+				echo "AmneziaWG uninstalled successfully."
+			fi
 			exit 0
 		fi
 	else
@@ -869,9 +959,10 @@ function manageMenu() {
 	echo "   2) List all users"
 	echo "   3) Revoke existing user"
 	echo "   4) Uninstall AmneziaWG"
-	echo "   5) Exit"
-	until [[ ${MENU_OPTION} =~ ^[1-5]$ ]]; do
-		read -rp "Select an option [1-5]: " MENU_OPTION
+	echo "   5) Uninstall AmneziaWG (configs only)"
+	echo "   6) Exit"
+	until [[ ${MENU_OPTION} =~ ^[1-6]$ ]]; do
+		read -rp "Select an option [1-6]: " MENU_OPTION
 	done
 	case "${MENU_OPTION}" in
 	1)
@@ -887,6 +978,9 @@ function manageMenu() {
 		uninstallAmneziaWG
 		;;
 	5)
+		uninstallAmneziaWG configs
+		;;
+	6)
 		exit 0
 		;;
 	esac
